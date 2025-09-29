@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>AR Quiz Show - Professional Edition</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.150.1/build/three.module.js"}}
+</script>
+<style>
+body{margin:0;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#000}
+#overlay{position:absolute;top:0;left:0;width:100%;height:100%;z-index:1;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at center,#1a1a2e 0%,#0f0f1e 100%)}
+#start-button{width:100%;height:100%;font-size:clamp(48px,12vw,96px);background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff;border:none;cursor:pointer;font-weight:300;letter-spacing:0.1em;text-transform:uppercase;position:relative;overflow:hidden}
+#start-button::before{content:'';position:absolute;top:-50%;left:-50%;width:200%;height:200%;background:radial-gradient(circle,rgba(255,255,255,0.1) 0%,transparent 70%);animation:pulse 2s ease-in-out infinite}
+@keyframes pulse{0%,100%{transform:scale(0.8);opacity:0}50%{transform:scale(1);opacity:1}}
+#start-button:hover{transform:scale(1.02);box-shadow:0 0 80px rgba(102,126,234,0.6)}
+#start-button small{font-size:0.3em;opacity:0.7;letter-spacing:0.2em;display:block;margin-top:0.5em}
+.webxr-hidden{display:none!important}
+</style>
+</head>
+<body>
+<div id="overlay">
+<button id="start-button">Quiz Show AR<small>Tap to Enter</small></button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+
+let camera,scene,renderer,clock,xrSession,activeController,controllers=[],game;
+let controllerSelectionPhase=false,selectionStartTime=0,holdStartTime={},selectedController=null;
+const HOLD_DURATION=2000,CLAP_THRESHOLD=0.1,CLAP_DURATION=1500;
+let clapStart=0,clapDetected=false;
+
+CanvasRenderingContext2D.prototype.roundRect=function(x,y,w,h,r){
+r=Math.min(r,w/2,h/2);
+this.beginPath();
+this.moveTo(x+r,y);
+this.arcTo(x+w,y,x+w,y+h,r);
+this.arcTo(x+w,y+h,x,y+h,r);
+this.arcTo(x,y+h,x,y,r);
+this.arcTo(x,y,x+w,y,r);
+this.closePath();
+return this;
+}
+
+init();
+
+function init(){
+scene=new THREE.Scene();
+camera=new THREE.PerspectiveCamera(70,window.innerWidth/window.innerHeight,0.01,50);
+clock=new THREE.Clock();
+renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.xr.enabled=true;
+renderer.setClearColor(0x000000,0);
+renderer.shadowMap.enabled=true;
+renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+renderer.outputEncoding=THREE.sRGBEncoding;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.2;
+document.body.appendChild(renderer.domElement);
+
+const amb=new THREE.AmbientLight(0xffffff,0.4);
+scene.add(amb);
+const key=new THREE.DirectionalLight(0xffffff,0.6);
+key.position.set(2,5,3);
+key.castShadow=true;
+key.shadow.mapSize.width=2048;
+key.shadow.mapSize.height=2048;
+scene.add(key);
+const rim=new THREE.DirectionalLight(0x8899ff,0.3);
+rim.position.set(-2,3,-2);
+scene.add(rim);
+
+scene.fog=new THREE.Fog(0x000000,2,8);
+
+document.getElementById('start-button').addEventListener('click',startAR);
+window.addEventListener('resize',onResize);
+}
+
+async function startAR(){
+if(!navigator.xr)return alert('WebXR not supported');
+try{
+const session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['local','hand-tracking']});
+onSessionStarted(session);
+}catch(e){alert('AR failed:'+e.message);}
+}
+
+function onSessionStarted(session){
+xrSession=session;
+document.getElementById('overlay').classList.add('webxr-hidden');
+renderer.xr.setReferenceSpaceType('local');
+renderer.xr.setSession(session);
+setupControllers();
+renderer.setAnimationLoop(render);
+session.addEventListener('end',onSessionEnd);
+controllerSelectionPhase=true;
+selectionStartTime=clock.getElapsedTime();
+}
+
+function onSessionEnd(){
+controllerSelectionPhase=false;
+if(game){game.dispose();game=null;}
+document.getElementById('overlay').classList.remove('webxr-hidden');
+renderer.setAnimationLoop(null);
+xrSession=null;
+}
+
+function setupControllers(){
+for(let i=0;i<2;i++){
+const ctrl=renderer.xr.getController(i);
+scene.add(ctrl);
+controllers.push(ctrl);
+}
+}
+
+function onResize(){
+camera.aspect=window.innerWidth/window.innerHeight;
+camera.updateProjectionMatrix();
+renderer.setSize(window.innerWidth,window.innerHeight);
+}
+
+function checkControllerSelection(){
+if(!controllerSelectionPhase)return;
+const t=clock.getElapsedTime();
+if((t-selectionStartTime)*1000>10000){
+selectedController=controllers[0].visible?0:1;
+activeController=controllers[selectedController];
+finishSelection();
+return;
+}
+for(let i=0;i<2;i++){
+if(!controllers[i].visible){holdStartTime[i]=null;continue;}
+if(!holdStartTime[i])holdStartTime[i]=t;
+if((t-holdStartTime[i])*1000>=HOLD_DURATION){
+selectedController=i;
+activeController=controllers[i];
+finishSelection();
+return;
+}
+}
+}
+
+function finishSelection(){
+controllerSelectionPhase=false;
+const g=new THREE.RingGeometry(0.05,0.08,32);
+const m=new THREE.MeshBasicMaterial({color:0x00ff88,transparent:true});
+const ring=new THREE.Mesh(g,m);
+ring.userData.anim=t=>{
+ring.scale.setScalar(1+Math.sin(t*5)*0.3);
+ring.material.opacity=Math.max(0,1-t/2);
+if(ring.material.opacity<=0){activeController.remove(ring);ring.geometry.dispose();ring.material.dispose();}
+};
+activeController.add(ring);
+game=new QuizGame(scene,activeController,renderer);
+}
+
+function checkClap(){
+if(!xrSession||!controllers[0].visible||!controllers[1].visible){clapDetected=false;clapStart=0;return;}
+const d=controllers[0].position.distanceTo(controllers[1].position);
+if(d<=CLAP_THRESHOLD){
+if(!clapDetected){clapDetected=true;clapStart=Date.now();}
+else if(Date.now()-clapStart>=CLAP_DURATION)xrSession.end();
+}else{clapDetected=false;clapStart=0;}
+}
+
+function render(time,frame){
+const dt=clock.getDelta();
+if(controllerSelectionPhase)checkControllerSelection();
+else{checkClap();if(game)game.update(dt,frame);}
+scene.traverse(o=>{if(o.userData.anim)o.userData.anim(clock.getElapsedTime());});
+renderer.render(scene,camera);
+}
+
+// === QUIZ GAME CLASS ===
+class QuizGame{
+constructor(scene,controller,renderer){
+this.scene=scene;
+this.ctrl=controller;
+this.renderer=renderer;
+this.state='MENU';
+this.scores={You:0,AI1:0,AI2:0};
+this.round=0;
+this.stage=new THREE.Group();
+this.stage.position.set(0,-0.2,-1);
+scene.add(this.stage);
+this.ui=new UI(this.stage);
+this.fx=new FX(this.stage);
+this.audio=new Audio(renderer.xr.getCamera(camera));
+this.questions=[
+{q:'What planet is known as the Red Planet?',a:['Venus','Mars','Jupiter','Saturn'],c:1},
+{q:'Who painted the Mona Lisa?',a:['Michelangelo','Da Vinci','Raphael','Donatello'],c:1},
+{q:'What is the speed of light?',a:['299,792 km/s','186,282 mi/s','Both A & B','Neither'],c:2},
+{q:'Which ocean is the largest?',a:['Atlantic','Indian','Arctic','Pacific'],c:3},
+{q:'What year did WW2 end?',a:['1943','1944','1945','1946'],c:2}
+];
+this.ai=[{react:700,acc:0.85},{react:900,acc:0.7}];
+this.init();
+}
+
+init(){
+this.ui.createBuzzers();
+this.ui.createScores(this.scores);
+this.showMenu();
+}
+
+showMenu(){
+this.state='MENU';
+this.ui.buzzers.visible=false;
+this.ui.showMenu(mode=>{
+this.maxRounds=mode==='QUICK'?1:3;
+this.startGame();
+});
+}
+
+startGame(){
+this.state='START';
+this.scores={You:0,AI1:0,AI2:0};
+this.round=0;
+this.ui.hideMenu();
+this.ui.updateScores(this.scores);
+this.ui.buzzers.visible=true;
+setTimeout(()=>this.nextRound(),1000);
+}
+
+nextRound(){
+if(this.round>=this.maxRounds)return this.endGame();
+this.round++;
+this.state='QUESTION';
+this.q=this.questions[Math.floor(Math.random()*this.questions.length)];
+this.ui.showQuestion(this.q,this.round,this.maxRounds);
+this.ui.resetBuzzers();
+this.countdown=5;
+this.countdownInt=setInterval(()=>{
+this.countdown--;
+this.ui.showCountdown(this.countdown);
+if(this.countdown<=0){
+clearInterval(this.countdownInt);
+this.state='BUZZER';
+this.ui.hideCountdown();
+this.ui.activateBuzzers();
+this.audio.play('ready');
+this.aiTimers=this.ai.map((a,i)=>setTimeout(()=>this.buzz('AI'+(i+1)),a.react+Math.random()*300));
+}
+},1000);
+}
+
+buzz(who){
+if(this.state!=='BUZZER')return;
+this.state='ANSWER';
+if(this.aiTimers)this.aiTimers.forEach(clearTimeout);
+this.audio.play('buzz');
+this.fx.pulse(this.ui['buzzer'+who]);
+this.ui.showBuzzerHit(who);
+this.ui.showAnswers(this.q);
+if(who==='You'){
+this.answerTimeout=setTimeout(()=>this.answer(-1,'You'),8000);
+}else{
+const aiIdx=parseInt(who.slice(2))-1;
+const correct=Math.random()<this.ai[aiIdx].acc;
+setTimeout(()=>this.answer(correct?this.q.c:Math.floor(Math.random()*4)===this.q.c?0:Math.floor(Math.random()*4),who),1500);
+}
+}
+
+answer(idx,who){
+if(this.answerTimeout){clearTimeout(this.answerTimeout);this.answerTimeout=null;}
+this.state='REVEAL';
+const correct=idx===this.q.c;
+this.scores[who]+=correct?100:-25;
+this.audio.play(correct?'correct':'wrong');
+if(correct)this.fx.confetti(this.ui.answerCards[idx]);
+this.ui.revealAnswer(idx,this.q.c);
+this.ui.updateScores(this.scores);
+setTimeout(()=>this.nextRound(),3000);
+}
+
+endGame(){
+this.state='END';
+this.ui.hideQuestion();
+this.ui.buzzers.visible=false;
+const winner=Object.keys(this.scores).reduce((a,b)=>this.scores[a]>this.scores[b]?a:b);
+this.ui.showEnd(winner,this.scores,()=>this.showMenu());
+}
+
+update(dt){
+this.ui.update(dt);
+this.fx.update(dt);
+const pos=new THREE.Vector3();
+this.ctrl.getWorldPosition(pos);
+switch(this.state){
+case 'MENU':
+case 'END':
+this.ui.checkTouch(pos);
+break;
+case 'BUZZER':
+if(this.ui.checkBuzzerHit(pos))this.buzz('You');
+break;
+case 'ANSWER':
+const a=this.ui.checkAnswerTouch(pos);
+if(a!==null)this.answer(a,'You');
+break;
+}
+}
+
+dispose(){this.scene.remove(this.stage);if(this.countdownInt)clearInterval(this.countdownInt);if(this.aiTimers)this.aiTimers.forEach(clearTimeout);}
+}
+
+// === UI CLASS ===
+class UI{
+constructor(stage){
+this.stage=stage;
+this.touches=[];
+}
+
+createBuzzers(){
+this.buzzers=new THREE.Group();
+this.stage.add(this.buzzers);
+
+
+const createBuzzer=(color,pos,name)=>{
+const g=new THREE.Group();
+// Glass dome
+const dome=new THREE.Mesh(
+new THREE.SphereGeometry(0.15,32,16,0,Math.PI*2,0,Math.PI/2),
+new THREE.MeshPhysicalMaterial({color,transmission:0.9,thickness:0.5,roughness:0.1,metalness:0.1,clearcoat:1})
+);
+dome.position.y=0.02;
+g.add(dome);
+// Chrome base
+const base=new THREE.Mesh(
+new THREE.CylinderGeometry(0.18,0.2,0.03,32),
+new THREE.MeshStandardMaterial({color:0x888888,metalness:0.9,roughness:0.2})
+);
+g.add(base);
+// Glow light
+const light=new THREE.PointLight(color,0,0.5);
+light.position.y=0.05;
+g.add(light);
+g.position.copy(pos);
+g.userData={light,dome,originalColor:color};
+this.buzzers.add(g);
+this['buzzer'+name]=g;
+return g;
+};
+
+createBuzzer(0x4466ff,new THREE.Vector3(0,0,0.2),'You');
+createBuzzer(0xff6644,new THREE.Vector3(-0.5,-0.1,-0.2),'AI1');
+createBuzzer(0x44ff66,new THREE.Vector3(0.5,-0.1,-0.2),'AI2');
+}
+
+resetBuzzers(){
+['You','AI1','AI2'].forEach(n=>{
+const b=this['buzzer'+n];
+b.userData.light.intensity=0;
+b.userData.dome.material.emissive=new THREE.Color(0x000000);
+});
+}
+
+activateBuzzers(){
+['You','AI1','AI2'].forEach(n=>{
+const b=this['buzzer'+n];
+b.userData.light.intensity=0.5;
+b.userData.dome.material.emissive=new THREE.Color(b.userData.originalColor).multiplyScalar(0.3);
+});
+}
+
+showBuzzerHit(who){
+this.resetBuzzers();
+const b=this['buzzer'+who];
+b.userData.light.intensity=2;
+b.userData.dome.material.emissive=new THREE.Color(b.userData.originalColor);
+}
+
+checkBuzzerHit(pos){
+const bp=new THREE.Vector3();
+this.buzzerYou.getWorldPosition(bp);
+return pos.distanceTo(bp)<0.2;
+}
+
+createScores(scores){
+this.scoreGroup=new THREE.Group();
+this.scoreGroup.position.set(0,0.7,-0.3);
+this.stage.add(this.scoreGroup);
+this.scoreCards={};
+let x=-0.4;
+Object.keys(scores).forEach(k=>{
+const card=this._makeCard(0.25,0.08,`${k}: 0`,{bg:'rgba(0,0,0,0.8)',size:24});
+card.position.x=x;
+x+=0.4;
+this.scoreGroup.add(card);
+this.scoreCards[k]=card;
+});
+}
+
+updateScores(scores){
+Object.keys(scores).forEach(k=>{
+const card=this.scoreCards[k];
+this._updateCard(card,`${k}: ${scores[k]}`,{bg:'rgba(0,0,0,0.8)',size:24});
+});
+}
+
+showQuestion(q,round,max){
+this.hideQuestion();
+this.qGroup=new THREE.Group();
+this.stage.add(this.qGroup);
+
+
+const qCard=this._makeCard(1.4,0.3,q.q,{bg:'linear-gradient(135deg,#667eea,#764ba2)',glow:true});
+qCard.position.y=0.3;
+this.qGroup.add(qCard);
+
+
+const rCard=this._makeCard(0.3,0.06,`Round ${round}/${max}`,{bg:'transparent',size:20});
+rCard.position.set(0,0.55,0);
+this.qGroup.add(rCard);
+}
+
+showAnswers(q){
+this.answerCards=[];
+q.a.forEach((a,i)=>{
+const card=this._makeCard(0.6,0.18,`${String.fromCharCode(65+i)}: ${a}`,{bg:'rgba(40,40,60,0.95)'});
+card.position.set((i%2-0.5)*0.65,-0.15-Math.floor(i/2)*0.2,0);
+card.userData.idx=i;
+this.qGroup.add(card);
+this.answerCards.push(card);
+});
+}
+
+checkAnswerTouch(pos){
+for(let card of this.answerCards){
+const cp=new THREE.Vector3();
+card.getWorldPosition(cp);
+if(pos.distanceTo(cp)<0.3)return card.userData.idx;
+}
+return null;
+}
+
+revealAnswer(selected,correct){
+this.answerCards.forEach((card,i)=>{
+const color=i===correct?'#52b788':i===selected?'#d00000':'#333';
+this._updateCard(card,card.userData.text,{bg:color});
+});
+}
+
+hideQuestion(){
+if(this.qGroup){this.stage.remove(this.qGroup);this.qGroup=null;}
+this.answerCards=[];
+}
+
+showCountdown(n){
+if(!this.cdDisplay){
+this.cdDisplay=this._makeCard(0.3,0.3,n.toString(),{bg:'transparent',size:120,color:'#ff0066'});
+this.cdDisplay.position.set(0,0.3,0.1);
+this.stage.add(this.cdDisplay);
+}else this._updateCard(this.cdDisplay,n.toString(),{bg:'transparent',size:120,color:'#ff0066'});
+if(n<=0)this.hideCountdown();
+}
+
+hideCountdown(){
+if(this.cdDisplay){this.stage.remove(this.cdDisplay);this.cdDisplay=null;}
+}
+
+showMenu(cb){
+this.menu=new THREE.Group();
+this.stage.add(this.menu);
+const title=this._makeCard(1,0.2,'QUIZ SHOW AR',{bg:'transparent',size:48});
+title.position.y=0.4;
+this.menu.add(title);
+const modes=[['QUICK','Quick Round'],['BEST3','Best of 3']];
+modes.forEach((m,i)=>{
+const btn=this._makeCard(0.7,0.15,m[1],{bg:'linear-gradient(90deg,#667eea,#764ba2)'});
+btn.position.y=0.1-i*0.2;
+btn.userData.click=()=>{cb(m[0]);this.touches=[];};
+this.menu.add(btn);
+this.touches.push(btn);
+});
+}
+
+hideMenu(){
+if(this.menu){this.stage.remove(this.menu);this.menu=null;}
+this.touches=[];
+}
+
+showEnd(winner,scores,cb){
+this.end=new THREE.Group();
+this.stage.add(this.end);
+const title=this._makeCard(1,0.2,`${winner} WINS!`,{bg:'transparent',size:56,color:'#ffd700'});
+title.position.y=0.4;
+this.end.add(title);
+Object.keys(scores).forEach((k,i)=>{
+const card=this._makeCard(0.5,0.1,`${k}: ${scores[k]}`,{bg:'rgba(0,0,0,0.5)',size:32});
+card.position.y=0.1-i*0.12;
+this.end.add(card);
+});
+const btn=this._makeCard(0.6,0.15,'Play Again',{bg:'linear-gradient(90deg,#667eea,#764ba2)'});
+btn.position.y=-0.3;
+btn.userData.click=cb;
+this.end.add(btn);
+this.touches=[btn];
+}
+
+checkTouch(pos){
+this.touches.forEach(t=>t.scale.set(1,1,1));
+for(let t of this.touches){
+const tp=new THREE.Vector3();
+t.getWorldPosition(tp);
+if(pos.distanceTo(tp)<0.35){
+t.scale.set(1.1,1.1,1.1);
+if(t.userData.click){t.userData.click();return true;}
+}
+}
+return false;
+}
+
+_makeCard(w,h,text,opts={}){
+const canvas=document.createElement('canvas');
+canvas.width=512;canvas.height=256;
+const ctx=canvas.getContext('2d');
+
+// Background
+if(opts.bg){
+if(opts.bg.includes('gradient')){
+const grad=ctx.createLinearGradient(0,0,512,256);
+const colors=opts.bg.match(/#[0-9a-f]{6}/gi);
+if(colors){grad.addColorStop(0,colors[0]);grad.addColorStop(1,colors[1]);}
+ctx.fillStyle=grad;
+}else ctx.fillStyle=opts.bg;
+ctx.roundRect(10,10,492,236,20);
+ctx.fill();
+}
+// Glow effect
+if(opts.glow){
+ctx.shadowBlur=30;
+ctx.shadowColor='rgba(255,255,255,0.5)';
+ctx.roundRect(10,10,492,236,20);
+ctx.fill();
+ctx.shadowBlur=0;
+}
+// Text
+ctx.fillStyle=opts.color||'#fff';
+ctx.font=`bold ${opts.size||36}px -apple-system,sans-serif`;
+ctx.textAlign='center';
+ctx.textBaseline='middle';
+ctx.fillText(text,256,128);
+
+const tex=new THREE.CanvasTexture(canvas);
+const mat=new THREE.MeshBasicMaterial({map:tex,transparent:true});
+const mesh=new THREE.Mesh(new THREE.PlaneGeometry(w,h),mat);
+mesh.userData.text=text;
+mesh.userData.ctx=ctx;
+mesh.userData.tex=tex;
+return mesh;
+}
+
+_updateCard(card,text,opts){
+const ctx=card.userData.ctx;
+ctx.clearRect(0,0,512,256);
+if(opts.bg){
+if(opts.bg.includes('gradient')){
+const grad=ctx.createLinearGradient(0,0,512,256);
+const colors=opts.bg.match(/#[0-9a-f]{6}/gi);
+if(colors){grad.addColorStop(0,colors[0]);grad.addColorStop(1,colors[1]);}
+ctx.fillStyle=grad;
+}else ctx.fillStyle=opts.bg;
+ctx.roundRect(10,10,492,236,20);
+ctx.fill();
+}
+ctx.fillStyle=opts.color||'#fff';
+ctx.font=`bold ${opts.size||36}px -apple-system,sans-serif`;
+ctx.textAlign='center';
+ctx.textBaseline='middle';
+ctx.fillText(text,256,128);
+card.userData.tex.needsUpdate=true;
+}
+
+update(dt){}
+}
+
+// === FX CLASS ===
+class FX{
+constructor(stage){
+this.stage=stage;
+this.particles=[];
+}
+
+pulse(obj){
+const ring=new THREE.Mesh(
+new THREE.RingGeometry(0.2,0.25,32),
+new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,side:THREE.DoubleSide})
+);
+ring.position.copy(obj.position);
+ring.userData.life=1;
+ring.userData.update=dt=>{
+ring.scale.multiplyScalar(1+dt*3);
+ring.material.opacity=ring.userData.life;
+ring.userData.life-=dt*2;
+if(ring.userData.life<=0){this.stage.remove(ring);this.particles.splice(this.particles.indexOf(ring),1);}
+};
+this.stage.add(ring);
+this.particles.push(ring);
+}
+
+confetti(obj){
+for(let i=0;i<30;i++){
+const g=new THREE.BoxGeometry(0.015,0.015,0.001);
+const m=new THREE.MeshBasicMaterial({color:new THREE.Color().setHSL(Math.random(),1,0.6)});
+const p=new THREE.Mesh(g,m);
+p.position.copy(obj.position);
+p.userData.vel=new THREE.Vector3((Math.random()-0.5)*0.8,Math.random()*0.8,(Math.random()-0.5)*0.8);
+p.userData.life=2;
+p.userData.update=dt=>{
+p.userData.vel.y-=dt*2;
+p.position.add(p.userData.vel.clone().multiplyScalar(dt));
+p.rotation.x+=dt*5;
+p.rotation.y+=dt*3;
+p.userData.life-=dt;
+if(p.userData.life<=0){this.stage.remove(p);this.particles.splice(this.particles.indexOf(p),1);}
+};
+this.stage.add(p);
+this.particles.push(p);
+}
+}
+
+update(dt){this.particles.forEach(p=>p.userData.update(dt));}
+}
+
+// === AUDIO CLASS ===
+class Audio{
+constructor(cam){
+this.listener=new THREE.AudioListener();
+cam.add(this.listener);
+}
+play(name){
+const ctx=this.listener.context;
+if(ctx.state==='suspended')ctx.resume();
+const osc=ctx.createOscillator();
+const gain=ctx.createGain();
+osc.connect(gain);
+gain.connect(ctx.destination);
+gain.gain.setValueAtTime(0,ctx.currentTime);
+switch(name){
+case'ready':osc.frequency.value=800;gain.gain.linearRampToValueAtTime(0.2,ctx.currentTime+0.01);gain.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+0.1);break;
+case'buzz':osc.frequency.value=440;osc.type='square';gain.gain.linearRampToValueAtTime(0.3,ctx.currentTime+0.01);gain.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+0.2);break;
+case'correct':osc.frequency.value=880;gain.gain.linearRampToValueAtTime(0.25,ctx.currentTime+0.01);gain.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+0.3);break;
+case'wrong':osc.frequency.value=220;osc.type='sawtooth';gain.gain.linearRampToValueAtTime(0.3,ctx.currentTime+0.01);gain.gain.exponentialRampToValueAtTime(0.001,ctx.currentTime+0.4);break;
+}
+osc.start();
+osc.stop(ctx.currentTime+1);
+}
+}
+</script>
+</body>
+</html>
